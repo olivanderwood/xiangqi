@@ -10,6 +10,13 @@ xq-core = { path = "../xq-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rand = "0.8"
+# gzip cho sách nhúng (2026-12-03): build.rs nén 4 file JSON lúc
+# build, load_embedded() giải nén lúc chạy — binary < 90 MB.
+# Backend mặc định miniz_oxide (pure Rust, chạy được cả wasm32).
+flate2 = "1"
+
+[build-dependencies]
+flate2 = "1"
 
 # wasm32: same `getrandom`/`js` story as xq-core (see there).
 [target.'cfg(target_arch = "wasm32")'.dependencies]

@@ -21,7 +21,11 @@
 //! learner (e.g. the 甲 branch of `r-vs-yuanyang`) grades `Acceptable`
 //! instead of `Book`, so a bad book line is not praised.
 
-use crate::schema::{BookNode, Lesson, Verdict};
+use crate::outcome::{
+    explain_endgame_grade, grade_endgame_move, outcome_of_children, outcome_of_node,
+    outcome_of_result, Outcome,
+};
+use crate::schema::{BookNode, Lesson, LessonKind, Verdict};
 use xq_core::analysis::Grade;
 use xq_core::board::Position;
 use xq_core::eval;
@@ -199,6 +203,30 @@ impl<'a> Tutor<'a> {
             })
     }
 
+    /// Result of the current position for an endgame lesson (plan
+    /// §5.5), from the learner's point of view: a finished game
+    /// first, then the current tree node's subtree (its leaf
+    /// verdicts / mate scores decide it), then the children at the
+    /// root. `None` for opening/middlegame lessons, and when the
+    /// tree does not decide the result. The Learn screen shows this
+    /// verdict instead of a centipawn chip in the complete card.
+    #[must_use]
+    pub fn endgame_outcome(&self) -> Option<Outcome> {
+        if self.lesson.kind != LessonKind::Endgame {
+            return None;
+        }
+        let learner = self.lesson.learner.color();
+        if let Some(outcome) = outcome_of_result(self.game.result(), learner) {
+            return Some(outcome);
+        }
+        if let Some(node) = self.current_node() {
+            if let Some(outcome) = outcome_of_node(node, self.game.pos.side(), learner) {
+                return Some(outcome);
+            }
+        }
+        outcome_of_children(self.current_children(), self.game.pos.side(), learner)
+    }
+
     /// Summary of the lesson so far (§5.3). `final_score` is the static
     /// eval from the learner's point of view.
     #[must_use]
@@ -245,19 +273,45 @@ impl<'a> Tutor<'a> {
             .position(|n| self.parse_book_mv(&n.mv).is_some_and(|m| m == mv));
         if let Some(idx) = child_idx {
             let node = &self.current_children()[idx];
-            let bad_branch = Self::all_leaves_bad_for_learner(node, learner);
-            let grade = if bad_branch {
-                Grade::Acceptable
+            // Endgame lessons grade by OUTCOME, not by the book move
+            // itself (plan §5.5): the result before the move (the
+            // learner picks the best outcome among the children) vs
+            // the result after it (the child's subtree). When the
+            // tree does not decide the result, fall back to the plain
+            // book grade — it IS a book move. Opening/middlegame
+            // lessons keep the existing grading untouched.
+            let (grade, explanation) = if self.lesson.kind == LessonKind::Endgame {
+                let before =
+                    outcome_of_children(self.current_children(), self.game.pos.side(), learner);
+                let after = outcome_of_node(node, self.game.pos.side().opposite(), learner);
+                match (before, after) {
+                    (Some(b), Some(a)) => {
+                        let g = grade_endgame_move(b, a);
+                        (g, explain_endgame_grade(b, a, g))
+                    }
+                    _ => (
+                        Grade::Book,
+                        node.note_vi
+                            .clone()
+                            .unwrap_or_else(|| "Đúng sách.".to_string()),
+                    ),
+                }
             } else {
-                Grade::Book
-            };
-            let explanation = if bad_branch {
-                "Nước này có trong sách, nhưng biến này dẫn tới thế xấu cho bạn — nên xem lại."
-                    .to_string()
-            } else {
-                node.note_vi
-                    .clone()
-                    .unwrap_or_else(|| "Đúng sách.".to_string())
+                let bad_branch = Self::all_leaves_bad_for_learner(node, learner);
+                if bad_branch {
+                    (
+                            Grade::Acceptable,
+                            "Nước này có trong sách, nhưng biến này dẫn tới thế xấu cho bạn — nên xem lại."
+                                .to_string(),
+                        )
+                } else {
+                    (
+                        Grade::Book,
+                        node.note_vi
+                            .clone()
+                            .unwrap_or_else(|| "Đúng sách.".to_string()),
+                    )
+                }
             };
             self.game.play(mv).expect("nước trong sách hợp lệ");
             self.node_path.push(idx);
@@ -577,7 +631,8 @@ mod tests {
     use super::direction_count;
     use super::Tutor;
     use super::TutorEvent;
-    use crate::schema::{BookNode, Learner, Lesson};
+    use crate::schema::{BookNode, End, Learner, Lesson};
+    use xq_core::analysis::Grade;
     use xq_core::board::Position;
     use xq_core::notation::parse_cn;
 
@@ -605,6 +660,9 @@ mod tests {
             learner: Learner::Red,
             level: 1,
             summary_vi: String::new(),
+            kind: crate::schema::LessonKind::Opening,
+            goal_vi: None,
+            grade_by_line: false,
             start_fen: None,
             max_plies: 40,
             sources: Vec::new(),
@@ -697,6 +755,154 @@ mod tests {
         assert_eq!(tutor.game.moves.len(), 0);
         assert_eq!(tutor.grades.len(), 0);
         assert_eq!(tutor.node_path.len(), 0);
+    }
+
+    #[test]
+    fn endgame_lesson_grades_by_outcome_not_by_book() {
+        // Same shape as `test_lesson`, but an endgame lesson whose
+        // leaves carry results: 马二进三 wins, 兵七进一 draws.
+        fn node_end(mv: &str, main: bool, score_cp: i32, end: End) -> BookNode {
+            BookNode {
+                mv: mv.to_string(),
+                note_vi: None,
+                next: vec![],
+                weight: 1.0,
+                main,
+                trap: false,
+                source_ref: None,
+                end: Some(end),
+                score_cp: Some(score_cp),
+            }
+        }
+        let mut lesson = test_lesson();
+        lesson.kind = crate::schema::LessonKind::Endgame;
+        lesson.tree = vec![node(
+            "炮二平五",
+            true,
+            30,
+            vec![node(
+                "马8进7",
+                true,
+                -10,
+                vec![
+                    node_end(
+                        "马二进三",
+                        true,
+                        25,
+                        End {
+                            verdict: crate::schema::Verdict::RedBetter,
+                            note_vi: "Đỏ thắng.".to_string(),
+                        },
+                    ),
+                    node_end(
+                        "兵七进一",
+                        false,
+                        15,
+                        End {
+                            verdict: crate::schema::Verdict::Equal,
+                            note_vi: "Hòa.".to_string(),
+                        },
+                    ),
+                ],
+            )],
+        )];
+        let mut tutor = Tutor::new(&lesson, 0x1234_5678);
+        // First move: before = Win (Red picks the winning leaf after
+        // Black's forced reply), after = Win → Best.
+        let mv = parse_cn(&Position::startpos(), "炮二平五").expect("parse first move");
+        let ev = tutor.on_user_move(mv);
+        assert!(matches!(
+            ev,
+            TutorEvent::Graded {
+                grade: Grade::Best,
+                ..
+            }
+        ));
+        tutor.next_opponent_move().expect("opponent reply");
+        // The winning leaf completes the lesson: the grade is in the
+        // summary (before = Win, after = Win → Best).
+        let mv = parse_cn(&tutor.game.pos.clone(), "马二进三").expect("parse winning move");
+        let ev = tutor.on_user_move(mv);
+        let TutorEvent::OpeningComplete { summary } = ev else {
+            panic!("leaf move completes the lesson, got Graded instead");
+        };
+        assert_eq!(summary.grades.last().map(|(_, g)| *g), Some(Grade::Best));
+        assert_eq!(
+            tutor.endgame_outcome(),
+            Some(crate::Outcome::Win { dtm_moves: None })
+        );
+    }
+
+    #[test]
+    fn endgame_lesson_slipping_to_draw_is_inaccurate() {
+        fn node_end(mv: &str, main: bool, score_cp: i32, end: End) -> BookNode {
+            BookNode {
+                mv: mv.to_string(),
+                note_vi: None,
+                next: vec![],
+                weight: 1.0,
+                main,
+                trap: false,
+                source_ref: None,
+                end: Some(end),
+                score_cp: Some(score_cp),
+            }
+        }
+        let mut lesson = test_lesson();
+        lesson.kind = crate::schema::LessonKind::Endgame;
+        lesson.tree = vec![node(
+            "炮二平五",
+            true,
+            30,
+            vec![node(
+                "马8进7",
+                true,
+                -10,
+                vec![
+                    node_end(
+                        "马二进三",
+                        true,
+                        25,
+                        End {
+                            verdict: crate::schema::Verdict::RedBetter,
+                            note_vi: "Đỏ thắng.".to_string(),
+                        },
+                    ),
+                    node_end(
+                        "兵七进一",
+                        false,
+                        15,
+                        End {
+                            verdict: crate::schema::Verdict::Equal,
+                            note_vi: "Hòa.".to_string(),
+                        },
+                    ),
+                ],
+            )],
+        )];
+        let mut tutor = Tutor::new(&lesson, 0x1234_5678);
+        let mv = parse_cn(&Position::startpos(), "炮二平五").expect("parse first move");
+        tutor.on_user_move(mv);
+        tutor.next_opponent_move().expect("opponent reply");
+        // The drawing leaf completes the lesson: the grade is in the
+        // summary (before = Win, after = Draw → Inaccurate).
+        let mv = parse_cn(&tutor.game.pos.clone(), "兵七进一").expect("parse drawing move");
+        let ev = tutor.on_user_move(mv);
+        let TutorEvent::OpeningComplete { summary } = ev else {
+            panic!("leaf move completes the lesson, got Graded instead");
+        };
+        assert_eq!(
+            summary.grades.last().map(|(_, g)| *g),
+            Some(Grade::Inaccurate)
+        );
+        assert_eq!(tutor.endgame_outcome(), Some(crate::Outcome::Draw));
+    }
+
+    #[test]
+    fn endgame_outcome_is_none_for_opening_lessons() {
+        let lesson = test_lesson();
+        let tutor = Tutor::new(&lesson, 0x1234_5678);
+        assert_eq!(tutor.endgame_outcome(), None);
     }
 
     #[test]

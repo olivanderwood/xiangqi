@@ -2,13 +2,20 @@
 //! §2.3, `xq-app/src/screens/learn_select.rs`, mockup page 3).
 //!
 //! A centred 880 px card: title + subtitle, a "Bạn chơi bên"
-//! label over two large Tiên/Hậu buttons, the lesson list for the
-//! chosen side (name + level stars and a green Check icon when
+//! label over two large Tiên/Hậu buttons, three kind tabs (Khai
+//! cuộc / Trung cuộc / Tàn cuộc — 2026-12-02, remembered for the
+//! session like the other picks), the lesson list for the chosen
+//! side + kind (name + level stars and a green Check icon when
 //! completed, from the shared embedded book), an intro panel (name,
 //! level, summary — no board preview), and bottom-right two buttons
 //! once a lesson is picked: "Bắt đầu học" (the Tutor lesson) and
 //! "Đánh với AI theo thế trận" (a full game vs the AI in that
 //! opening line — Hieu, 2026-11-19).
+//!
+//! Middlegame/endgame rows carry a second line (goal + source
+//! note): batch 1 has 8 repeated lesson names whose goals are
+//! identical too, so the source game is what tells them apart
+//! (2026-12-02).
 //!
 //! # Lesson handover (integration)
 //!
@@ -37,13 +44,31 @@ use crate::widgets::{
     secondary_button_with_icon, HEADER_HEIGHT,
 };
 use xq_book::Lesson;
+use xq_book::LessonKind;
 use xq_core::types::Color;
+
+/// Truncate a note to `max` characters (for the lesson row's second
+/// line): source titles carry the game reference that tells
+/// same-named lessons apart, but the full title does not fit the
+/// 380 px list.
+fn truncate_note(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
 
 /// Learn-select screen state.
 #[derive(Default)]
 pub struct State {
     /// Chosen side (`None` until the learner picks Tiên/Hậu).
     pub side: Option<Color>,
+    /// Chosen lesson kind tab (remembered for the session, like the
+    /// other picks — 2026-12-02).
+    pub tab: LessonKind,
     /// Chosen lesson id.
     pub selected: Option<String>,
     /// The pick, stored by [`Msg::StartLesson`] for the integration
@@ -64,6 +89,8 @@ pub enum Msg {
     ShowAbout,
     /// Pick a side (clears the lesson pick).
     SelectSide(Color),
+    /// Pick a lesson-kind tab (clears the lesson pick).
+    SelectTab(LessonKind),
     /// Pick a lesson.
     SelectLesson(String),
     /// Store the pick and go to the Learn screen.
@@ -106,6 +133,11 @@ impl State {
             Msg::Ignored => Task::none(),
             Msg::SelectSide(side) => {
                 self.side = Some(side);
+                self.selected = None;
+                Task::none()
+            }
+            Msg::SelectTab(kind) => {
+                self.tab = kind;
                 self.selected = None;
                 Task::none()
             }
@@ -288,6 +320,11 @@ impl State {
     /// "Đã hoàn thành" when the lesson is done. `CompletedMark`
     /// carries its own "✓" glyph, so the glyph is stripped here —
     /// the icon replaces it, it must not appear twice.
+    ///
+    /// Middlegame/endgame rows add a second line (goal + source
+    /// note): batch 1 has repeated lesson names whose goals are
+    /// identical too, so the source game is what tells them apart
+    /// (2026-12-02 — e.g. the two "Xe Đen giữ lộ giữa" mirrors).
     fn lesson_row(
         &self,
         lesson: &Lesson,
@@ -331,13 +368,39 @@ impl State {
                     .style(|_: &iced::Theme| iced::widget::text::Style { color: Some(GOLD) }),
             );
         }
+        let mut content: Element<'_, Msg> = label.into();
+        if lesson.kind != LessonKind::Opening {
+            let mut note = String::new();
+            if let Some(goal) = &lesson.goal_vi {
+                note.push_str(goal);
+            }
+            if let Some(src) = lesson.sources.first() {
+                if !note.is_empty() {
+                    note.push_str(" — ");
+                }
+                note.push_str(&truncate_note(&src.title, 48));
+            }
+            if !note.is_empty() {
+                content = column![
+                    content,
+                    text(note)
+                        .size(FONT_CAPTION)
+                        .font(theme::inter_font_medium())
+                        .style(|_: &iced::Theme| iced::widget::text::Style {
+                            color: Some(TEXT_DIM)
+                        }),
+                ]
+                .spacing(2)
+                .into();
+            }
+        }
         let selected = self.selected.as_deref() == Some(lesson.id.as_str());
         let style = if selected {
             theme::primary_button_style
         } else {
             theme::secondary_button_style
         };
-        Button::new(label)
+        Button::new(content)
             .on_press(Msg::SelectLesson(lesson.id.clone()))
             .style(style)
             .padding(SPACE_12)
@@ -345,8 +408,34 @@ impl State {
             .into()
     }
 
-    /// Centred 880 px card: title, subtitle, side control, lesson
-    /// list + intro panel, "Bắt đầu học" bottom-right.
+    /// One kind tab (Khai cuộc / Trung cuộc / Tàn cuộc): the
+    /// selected tab reads as a primary button, the others as
+    /// secondary ones.
+    fn tab_button(&self, kind: LessonKind) -> Element<'_, Msg> {
+        let label = match kind {
+            LessonKind::Opening => i18n::t(Key::LearnTabOpening),
+            LessonKind::Middlegame => i18n::t(Key::LearnTabMiddlegame),
+            LessonKind::Endgame => i18n::t(Key::LearnTabEndgame),
+        };
+        let style = if self.tab == kind {
+            theme::primary_button_style
+        } else {
+            theme::secondary_button_style
+        };
+        Button::new(
+            text(label)
+                .size(FONT_BODY)
+                .font(theme::inter_font_semibold()),
+        )
+        .on_press(Msg::SelectTab(kind))
+        .style(style)
+        .padding(SPACE_12)
+        .width(Length::Fill)
+        .into()
+    }
+
+    /// Centred 880 px card: title, subtitle, side control, kind
+    /// tabs, lesson list + intro panel, "Bắt đầu học" bottom-right.
     pub fn view(&self, shared: &Shared) -> Element<'_, Msg> {
         let mut card_col = column![
             text(i18n::t(Key::LearnOpenings))
@@ -358,11 +447,17 @@ impl State {
                     color: Some(TEXT_DIM),
                 }),
             self.side_control(),
+            row![
+                self.tab_button(LessonKind::Opening),
+                self.tab_button(LessonKind::Middlegame),
+                self.tab_button(LessonKind::Endgame),
+            ]
+            .spacing(SPACE_12),
         ]
         .spacing(SPACE_8);
 
         if let Some(side) = self.side {
-            let lessons: Vec<&Lesson> = shared.book.by_learner(side);
+            let lessons: Vec<&Lesson> = shared.book.by_learner_and_kind(side, self.tab);
             if lessons.is_empty() {
                 card_col = card_col.push(text(i18n::t(Key::NoLessonsYet)).size(FONT_BODY));
             } else {
@@ -388,10 +483,12 @@ impl State {
                 let mut body = row![list_el].spacing(SPACE_16);
                 if let Some(id) = &self.selected {
                     if let Some(lesson) = lessons.iter().find(|l| &l.id == id) {
-                        // Intro panel: name, level, summary — no board
-                        // preview (Hieu 2026-11-13: the board image
-                        // in the opening intro is unnecessary).
-                        let intro = column![
+                        // Intro panel: name, level, goal (when the
+                        // lesson has one — middlegame/endgame),
+                        // summary — no board preview (Hieu 2026-11-13:
+                        // the board image in the opening intro is
+                        // unnecessary).
+                        let mut intro = column![
                             text(lesson.name_vi.clone())
                                 .size(FONT_SCREEN_TITLE)
                                 .font(theme::inter_font_semibold()),
@@ -399,11 +496,18 @@ impl State {
                                 i18n::t(Key::LevelStars).replace("{n}", &lesson.level.to_string())
                             )
                             .size(FONT_BODY),
-                            text(i18n::t(Key::IntroTitle)).size(FONT_BODY),
-                            text(lesson.summary_vi.clone()).size(FONT_BODY),
                         ]
                         .spacing(SPACE_8)
                         .width(Length::Fill);
+                        if let Some(goal) = &lesson.goal_vi {
+                            intro = intro.push(
+                                text(i18n::t(Key::LessonGoal).replace("{goal}", goal))
+                                    .size(FONT_BODY)
+                                    .font(theme::inter_font_semibold()),
+                            );
+                        }
+                        intro = intro.push(text(i18n::t(Key::IntroTitle)).size(FONT_BODY));
+                        intro = intro.push(text(lesson.summary_vi.clone()).size(FONT_BODY));
                         body = body.push(intro);
                     }
                 }
@@ -536,6 +640,50 @@ mod tests {
         let _ = st.update(Msg::SelectLesson("some-id".to_string()), &mut shared);
         assert_eq!(st.selected.as_deref(), Some("some-id"));
         let _ = st.update(Msg::SelectSide(Color::Black), &mut shared);
+        assert!(st.selected.is_none());
+    }
+
+    #[test]
+    fn kind_tab_defaults_to_opening_and_filters() {
+        let mut shared = Shared::new();
+        let mut st = State::new(&shared);
+        assert_eq!(st.tab, LessonKind::Opening);
+        // The embedded book has 37 opening lessons (25 Red),
+        // 270 middlegame lessons (135 Red) and 102 endgame
+        // lessons (64 Red).
+        assert_eq!(
+            shared
+                .book
+                .by_learner_and_kind(Color::Red, LessonKind::Opening)
+                .len(),
+            25
+        );
+        assert_eq!(
+            shared
+                .book
+                .by_learner_and_kind(Color::Red, LessonKind::Middlegame)
+                .len(),
+            135
+        );
+        assert_eq!(
+            shared
+                .book
+                .by_learner_and_kind(Color::Red, LessonKind::Endgame)
+                .len(),
+            64
+        );
+        let _ = st.update(Msg::SelectTab(LessonKind::Endgame), &mut shared);
+        assert_eq!(st.tab, LessonKind::Endgame);
+    }
+
+    #[test]
+    fn picking_a_tab_clears_the_lesson() {
+        let mut shared = Shared::new();
+        let mut st = State::new(&shared);
+        let _ = st.update(Msg::SelectSide(Color::Red), &mut shared);
+        let _ = st.update(Msg::SelectLesson("some-id".to_string()), &mut shared);
+        assert_eq!(st.selected.as_deref(), Some("some-id"));
+        let _ = st.update(Msg::SelectTab(LessonKind::Middlegame), &mut shared);
         assert!(st.selected.is_none());
     }
 

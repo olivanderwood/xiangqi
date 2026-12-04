@@ -4,10 +4,14 @@
 //! Pikafish IS the book (Hieu, 2026-11-11 — see
 //! `docs/DECISIONS-learn.md` §6): hints, scores and grading all come
 //! from the stored dataset (`BookNode::score_cp`), never from a live
-//! engine. The only engine use on this screen is the out-of-book
+//! engine. The only engine uses on this screen are the out-of-book
 //! opponent fallback (§5.3.4): after the learner leaves the book and
 //! chooses "Tiếp tục", the opponent is played by the shared engine
-//! (Medium) through this screen's own [`AiWorker`].
+//! (Medium) through this screen's own [`AiWorker`] — and, since
+//! 2026-12-02, the engine grade for an off-book learner move in a
+//! middlegame/endgame lesson (Q3): the Tutor cannot judge a move the
+//! book does not teach, so the engine judges it instead, after the
+//! piece has landed.
 //!
 //! # INVARIANT — the piece must land before any computation starts
 //!
@@ -46,7 +50,7 @@ use std::time::Duration;
 
 use iced::widget::{column, container, mouse_area, row, scrollable, text, Space, Stack};
 use iced::{Color, Element, Length, Point, Rectangle, Size, Subscription, Task, Theme};
-use xq_book::schema::{BookNode, Lesson};
+use xq_book::schema::{BookNode, Lesson, LessonKind};
 use xq_book::tree::node_at;
 use xq_book::{direction_count, BookHint, LessonSummary, Tutor, TutorEvent};
 use xq_core::analysis::{explain_tags, tags_for, Grade};
@@ -116,11 +120,24 @@ fn map_chessdb_msg(msg: ChessDbPanelMsg) -> Msg {
 }
 
 /// Map an [`AiResponse`] (non-`Clone`) to [`Msg`]: this screen only
-/// ever waits for an out-of-book opponent `BestMove`; every other
-/// response is dropped.
+/// ever waits for an out-of-book opponent `BestMove` or an engine
+/// grade for an off-book learner move (`Graded`, middlegame/endgame
+/// lessons); every other response is dropped.
 fn map_ai_response(resp: AiResponse) -> Msg {
     match resp {
         AiResponse::BestMove { req_id, mv, .. } => Msg::OpponentAiMove { req_id, mv },
+        AiResponse::Graded {
+            req_id,
+            grade,
+            best,
+            explanation,
+            ..
+        } => Msg::EngineGrade {
+            req_id,
+            grade,
+            best,
+            explanation,
+        },
         _ => Msg::Ignored,
     }
 }
@@ -297,6 +314,16 @@ pub enum Msg {
     },
     /// The engine's out-of-book opponent move arrived.
     OpponentAiMove { req_id: u64, mv: Move },
+    /// The engine's grade for an off-book learner move in a
+    /// middlegame/endgame lesson arrived (Q3 — the Tutor grades
+    /// off-book moves `Acceptable` without judging them; the engine
+    /// judges them instead, asynchronously, after the piece landed).
+    EngineGrade {
+        req_id: u64,
+        grade: Grade,
+        best: Option<Move>,
+        explanation: String,
+    },
     /// A worker response this screen does not need.
     Ignored,
     /// Exit save prompt: save the lesson progress, then go to the
@@ -351,6 +378,17 @@ pub struct State {
     /// children.
     show_opponent_choice: bool,
     opponent_ai_req: Option<u64>,
+    /// An off-book learner move waiting for its engine grade
+    /// (middlegame/endgame lessons, Q3): `(move, moves before it,
+    /// start FEN)`. Set in `play_user_move`, sent from `settle()` —
+    /// only after the piece has landed (the landing invariant).
+    /// `None` once sent or when the learner moves on (undo/retry).
+    pending_engine_grade: Option<(Move, Vec<Move>, String)>,
+    /// The outstanding engine-grade request + the index into
+    /// `grades` it belongs to (`None` when no grade is outstanding).
+    /// A stale answer is dropped by `req_id`.
+    grade_req_id: Option<u64>,
+    grade_move_index: Option<usize>,
     last_grade: Option<(Grade, String, Option<Move>)>,
     /// Position before the graded move (renders its best move).
     grade_pos: Option<Position>,
@@ -447,6 +485,9 @@ impl State {
             next_preview: None,
             show_opponent_choice: false,
             opponent_ai_req: None,
+            pending_engine_grade: None,
+            grade_req_id: None,
+            grade_move_index: None,
             last_grade: None,
             grade_pos: None,
             off_book_pending: false,
@@ -802,6 +843,14 @@ impl State {
             .and_then(|f| Position::from_fen(f).ok())
             .unwrap_or_else(Position::startpos);
         self.lesson = Some(lesson);
+        // Endgame lessons: the ChessDB section shows the tablebase
+        // line (plan §6.5); other lessons hide it.
+        let endgame_learner = self
+            .lesson
+            .as_ref()
+            .filter(|l| l.kind == LessonKind::Endgame)
+            .map(|l| l.learner.color());
+        self.chessdb.set_endgame_learner(endgame_learner);
         self.game = Game::new(start);
         self.node_path.clear();
         self.grades.clear();
@@ -817,6 +866,9 @@ impl State {
         self.next_preview = None;
         self.show_opponent_choice = false;
         self.opponent_ai_req = None;
+        self.pending_engine_grade = None;
+        self.grade_req_id = None;
+        self.grade_move_index = None;
         self.last_grade = None;
         self.grade_pos = None;
         self.off_book_pending = false;
@@ -924,13 +976,39 @@ impl State {
 
     /// Post-move settle step (called at the end of `update` and after
     /// an animation finishes): refresh hints and ask ChessDB, but
-    /// only once the piece has landed.
+    /// only once the piece has landed. Also sends a pending engine
+    /// grade (same gate — the worker must not start grading while
+    /// the piece is still sliding).
     fn settle(&mut self, _shared: &Shared) {
         if self.board.is_animating() {
             return;
         }
         self.refresh_hints();
         self.request_chessdb();
+        self.maybe_send_engine_grade();
+    }
+
+    /// Send a pending off-book engine grade (Q3), if any. The grade
+    /// belongs to the last graded learner move; a finished lesson
+    /// drops it (there is nothing left to grade).
+    fn maybe_send_engine_grade(&mut self) {
+        if self.complete.is_some() {
+            self.pending_engine_grade = None;
+            return;
+        }
+        let Some((mv, moves_before, start_fen)) = self.pending_engine_grade.take() else {
+            return;
+        };
+        self.next_req_id += 1;
+        let req_id = self.next_req_id;
+        self.grade_req_id = Some(req_id);
+        self.grade_move_index = Some(self.grades.len().saturating_sub(1));
+        let _ = self.ai_tx.send(AiRequest::GradeMove {
+            start_fen,
+            moves: moves_before,
+            mv,
+            req_id,
+        });
     }
 
     /// Play a move (user, tutor or engine). `animate` says whether
@@ -1022,6 +1100,22 @@ impl State {
                 } else {
                     self.off_book_pending = true;
                     self.next_preview = None;
+                    // Q3 (2026-12-02): in middlegame/endgame lessons
+                    // an off-book move is judged by the engine, not
+                    // left as "not in the book" — the Tutor has no
+                    // engine, so the screen asks its worker. The
+                    // request is sent from `settle()` (after the
+                    // piece lands) and answered as `Msg::EngineGrade`.
+                    // Opening lessons keep the old behaviour (no live
+                    // engine in lessons — "Pikafish LÀ sách").
+                    if self.lesson.as_ref().is_some_and(|l| {
+                        matches!(l.kind, LessonKind::Middlegame | LessonKind::Endgame)
+                    }) {
+                        let mut moves_before = self.game.moves.clone();
+                        moves_before.pop();
+                        self.pending_engine_grade =
+                            Some((mv, moves_before, self.game.start.to_fen()));
+                    }
                 }
                 self.maybe_complete();
             }
@@ -1082,13 +1176,23 @@ impl State {
         }
     }
 
-    /// Undo (Hieu, 2026-11-12): go back to before the learner's last
+    /// Drop a pending off-book engine grade (undo / retry / restart):
+    /// the move it grades is gone. A stale answer that still arrives
+    /// is dropped by `req_id` (no `Stop` is sent — the grade is a
+    /// short background job, and stopping would also kill the
+    /// opponent's calculation sharing the engine).
+    fn cancel_engine_grade(&mut self) {
+        self.pending_engine_grade = None;
+        self.grade_req_id = None;
+        self.grade_move_index = None;
+    }
     /// move so they can try a different one. Cancels a pending
     /// opponent move / AI calculation first. Undoes the opponent's
     /// reply too when it has already been played. Returns `false`
     /// when there is nothing to undo.
     pub fn undo(&mut self) -> bool {
         self.cancel_opponent_ai();
+        self.cancel_engine_grade();
         self.opponent_due = None;
         self.show_opponent_choice = false;
         self.off_book_pending = false;
@@ -1132,6 +1236,7 @@ impl State {
 
     fn retry(&mut self) {
         self.cancel_opponent_ai();
+        self.cancel_engine_grade();
         if let Some(tutor) = &mut self.tutor {
             tutor.retry();
         }
@@ -1628,6 +1733,33 @@ impl State {
                 self.settle(shared);
                 Task::none()
             }
+            Msg::EngineGrade {
+                req_id,
+                grade,
+                best,
+                explanation,
+            } => {
+                if response_is_current(req_id, self.grade_req_id) {
+                    self.grade_req_id = None;
+                    // Only the latest graded move may change: a newer
+                    // move (or an undo) since the request makes this
+                    // grade stale.
+                    if let Some(idx) = self.grade_move_index.take() {
+                        if idx < self.grades.len() && idx == self.grades.len() - 1 {
+                            self.grades[idx].1 = grade;
+                            if let (Some(slot), Some(pos_before)) =
+                                (self.graded_best.get_mut(idx), self.grade_pos.clone())
+                            {
+                                *slot = best.map(|b| (b, pos_before));
+                            }
+                            self.last_grade = Some((grade, explanation.clone(), best));
+                            self.tutor_message = explanation;
+                        }
+                    }
+                }
+                self.settle(shared);
+                Task::none()
+            }
         }
     }
 
@@ -1989,6 +2121,18 @@ impl State {
             disabled_button_with_icon(i18n::t(Key::Undo), Icon::Undo).into()
         };
         col = col.push(text(lesson.name_vi.clone()).size(FONT_SCREEN_TITLE));
+        // Lesson goal (middlegame/endgame, 2026-12-02): the short
+        // objective right under the name — e.g. "Tìm nước thắng Xe"
+        // or "Giữ hòa". For theory lesson #31 the goal itself carries
+        // the caveat ("Tìm cách thắng (thế khó thắng)"): the lesson
+        // is a draw with best defence, never a certain win.
+        if let Some(goal) = &lesson.goal_vi {
+            col = col.push(
+                text(i18n::t(Key::LessonGoal).replace("{goal}", goal))
+                    .size(FONT_BODY)
+                    .font(theme::inter_font_semibold()),
+            );
+        }
         col = col.push(
             row![progress, Space::new().width(Length::Fill), undo_btn]
                 .spacing(8)
@@ -2288,10 +2432,30 @@ impl State {
         if let Some(note) = &summary.end_note_vi {
             col = col.push(text(note.clone()).size(FONT_BODY));
         }
-        col = col.push(
-            text(i18n::t(Key::EngineScore).replace("{n}", &summary.final_score.to_string()))
-                .size(FONT_BODY),
-        );
+        // Endgame lessons show the RESULT (win/draw/loss from the
+        // tree — plan §5.5/§6.5) instead of the static centipawn
+        // chip: a cp number cannot say whether a won endgame was
+        // kept or a drawn one was held.
+        if self
+            .lesson
+            .as_ref()
+            .is_some_and(|l| l.kind == LessonKind::Endgame)
+        {
+            if let Some(outcome) = self.tutor.as_ref().and_then(|t| t.endgame_outcome()) {
+                col = col.push(
+                    text(
+                        i18n::t(Key::LessonOutcome)
+                            .replace("{result}", &i18n::outcome_label(outcome)),
+                    )
+                    .size(FONT_BODY),
+                );
+            }
+        } else {
+            col = col.push(
+                text(i18n::t(Key::EngineScore).replace("{n}", &summary.final_score.to_string()))
+                    .size(FONT_BODY),
+            );
+        }
         // "Đánh tiếp với AI" only when the finished game can actually
         // continue: a lesson ending in checkmate (a trap leaf) has no
         // legal move left, so there is nothing to play on (Hieu,
@@ -2510,10 +2674,23 @@ mod tests {
             let mut st = State::new(&shared);
             st.start(&lesson.id, red, &mut shared);
             let mut guard = 0;
-            while st.complete.is_none() && guard < 100 {
+            while st.complete.is_none() && guard < 200 {
                 guard += 1;
                 if st.show_opponent_choice {
                     st.play_opponent_choice(0, &shared);
+                    continue;
+                }
+                if !st.is_learner_turn() {
+                    // The opponent opens (or replies): a lesson can
+                    // start with the opponent to move (e.g. a Black
+                    // theory lesson whose start FEN has Red to move),
+                    // and the choice panel above picks the variation
+                    // when there are >= 2. Playing the tree's next
+                    // move as a user move here would hand the
+                    // opponent's move to the learner and stall the
+                    // choice panel: the Tutor refuses an opponent
+                    // move on the learner's turn.
+                    st.play_opponent(&shared);
                     continue;
                 }
                 let children = st.children().to_vec();
@@ -2524,9 +2701,6 @@ mod tests {
                     .expect("a book move for the learner");
                 let mv = notation::parse_cn(&st.game.pos, &node.mv).expect("book move parses");
                 st.play_user_move(mv, &shared, false);
-                if st.complete.is_none() {
-                    st.play_opponent(&shared);
-                }
             }
             assert!(
                 st.complete.is_some(),
@@ -2534,6 +2708,21 @@ mod tests {
                 lesson.id
             );
             let moves = st.game.moves.len();
+            if !st.game.can_continue() {
+                // A lesson ending in checkmate (a mate-in-N endgame
+                // or a middlegame trap leaf) cannot continue: the
+                // handover returns None by design, and the Learn
+                // screen keeps its game. (A repetition draw still
+                // continues — the handover restarts the repetition
+                // clock — so the gate is can_continue, not the raw
+                // game result.)
+                assert!(
+                    st.take_continue_game().is_none(),
+                    "lesson {} ends over but handover returned a game",
+                    lesson.id
+                );
+                continue;
+            }
             let (game, human) = st.take_continue_game().expect("handover");
             assert_eq!(game.moves.len(), moves);
             assert_eq!(human, lesson.learner.color());
@@ -2653,6 +2842,80 @@ mod tests {
         assert_eq!(resumed.game.pos.to_fen(), st.game.pos.to_fen());
         assert_eq!(resumed.node_path, st.node_path);
         assert_eq!(resumed.progress_percent(), pct);
+    }
+
+    #[test]
+    fn off_book_move_in_mid_endgame_lesson_is_engine_graded() {
+        // Q3 (2026-12-02): an off-book learner move in a
+        // middlegame/endgame lesson is judged by the engine, not left
+        // as "not in the book". Opening lessons keep the old
+        // behaviour (no live engine in lessons).
+        fn lesson(kind: LessonKind) -> Lesson {
+            Lesson {
+                id: format!("test-{}", kind.label_vi()),
+                name_vi: "Bài kiểm tra".to_string(),
+                name_zh: String::new(),
+                learner: xq_book::schema::Learner::Red,
+                level: 1,
+                summary_vi: String::new(),
+                start_fen: None,
+                max_plies: 4,
+                kind,
+                goal_vi: Some("Mục tiêu kiểm tra".to_string()),
+                grade_by_line: false,
+                sources: Vec::new(),
+                tree: vec![node("炮二平五", true, 30)],
+            }
+        }
+        let mut shared = Shared::new();
+        // Middlegame: the off-book move queues an engine grade.
+        let mut st = State::new(&shared);
+        st.start_lesson(lesson(LessonKind::Middlegame));
+        let off_book = notation::parse_cn(&st.game.pos, "马二进三").expect("horse move parses");
+        st.play_user_move(off_book, &shared, false);
+        assert!(st.off_book_pending);
+        assert!(st.pending_engine_grade.is_some(), "grade queued");
+        // The request goes out from settle() (the piece already
+        // landed: animate=false, so no animation is running).
+        st.settle(&shared);
+        assert!(st.pending_engine_grade.is_none(), "grade sent");
+        let req_id = st.grade_req_id.expect("a grade request id");
+        assert_eq!(st.grade_move_index, Some(0));
+        // A stale answer is dropped; the current one replaces the
+        // Tutor's placeholder grade.
+        let _ = st.update(
+            Msg::EngineGrade {
+                req_id: req_id + 1,
+                grade: Grade::Blunder,
+                best: None,
+                explanation: "Sai".to_string(),
+            },
+            &mut shared,
+        );
+        assert_eq!(st.grades[0].1, Grade::Acceptable, "stale grade ignored");
+        let _ = st.update(
+            Msg::EngineGrade {
+                req_id,
+                grade: Grade::Good,
+                best: None,
+                explanation: "Nước tốt".to_string(),
+            },
+            &mut shared,
+        );
+        assert_eq!(st.grades[0].1, Grade::Good);
+        assert_eq!(st.tutor_message, "Nước tốt");
+        // Opening: the same off-book move queues nothing.
+        let mut st2 = State::new(&shared);
+        st2.start_lesson(lesson(LessonKind::Opening));
+        let off_book = notation::parse_cn(&st2.game.pos, "马二进三").expect("horse move parses");
+        st2.play_user_move(off_book, &shared, false);
+        assert!(st2.off_book_pending);
+        assert!(
+            st2.pending_engine_grade.is_none(),
+            "opening lessons never ask the engine"
+        );
+        st2.settle(&shared);
+        assert!(st2.grade_req_id.is_none());
     }
 
     #[test]

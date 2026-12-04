@@ -185,6 +185,24 @@ pub enum Key {
     ChessDbNoData,
     ChessDbWinRate,
     ChessDbBestMove,
+    /// Tablebase line in the ChessDB section of endgame lessons.
+    ChessDbTablebase,
+    TablebaseWin,
+    TablebaseDraw,
+    TablebaseLoss,
+    /// Lesson-kind tabs in the lesson picker (2026-12-02).
+    LearnTabOpening,
+    LearnTabMiddlegame,
+    LearnTabEndgame,
+    /// Lesson goal line under the lesson name (Learn screen).
+    LessonGoal,
+    /// Endgame outcome in the lesson-complete card.
+    LessonOutcome,
+    OutcomeWin,
+    OutcomeWinMate,
+    OutcomeDraw,
+    OutcomeLoss,
+    OutcomeLossMate,
     // --- Self practice mode (Hieu, 2026-11-12) ---
     PracticeTitle,
     PracticeDifficulty,
@@ -418,6 +436,20 @@ fn t_vi(key: Key) -> &'static str {
         Key::ChessDbNoData => "ChessDB chưa có dữ liệu cho thế cờ này",
         Key::ChessDbWinRate => "Đỏ thắng {n}% • Hòa {m}% • Thua {k}%",
         Key::ChessDbBestMove => "Nước tốt nhất: {name}",
+        Key::ChessDbTablebase => "Tablebase: {result} ({n} nước)",
+        Key::TablebaseWin => "thắng",
+        Key::TablebaseDraw => "hòa",
+        Key::TablebaseLoss => "thua",
+        Key::LearnTabOpening => "Khai cuộc",
+        Key::LearnTabMiddlegame => "Trung cuộc",
+        Key::LearnTabEndgame => "Tàn cuộc",
+        Key::LessonGoal => "Mục tiêu: {goal}",
+        Key::LessonOutcome => "Kết quả: {result}",
+        Key::OutcomeWin => "Thắng",
+        Key::OutcomeWinMate => "Thắng (chiếu hết trong {n} nước)",
+        Key::OutcomeDraw => "Hòa",
+        Key::OutcomeLoss => "Thua",
+        Key::OutcomeLossMate => "Thua (bị chiếu hết trong {n} nước)",
         Key::NotationEn => "Tiếng Anh (C2-5)",
         Key::LanguageLabel => "Ngôn ngữ",
         Key::LanguageVi => "Tiếng Việt",
@@ -651,6 +683,20 @@ fn t_en(key: Key) -> &'static str {
         Key::ChessDbNoData => "ChessDB has no data for this position",
         Key::ChessDbWinRate => "Red wins {n}% • Draw {m}% • Loses {k}%",
         Key::ChessDbBestMove => "Best move: {name}",
+        Key::ChessDbTablebase => "Tablebase: {result} ({n} moves)",
+        Key::TablebaseWin => "win",
+        Key::TablebaseDraw => "draw",
+        Key::TablebaseLoss => "loss",
+        Key::LearnTabOpening => "Opening",
+        Key::LearnTabMiddlegame => "Middlegame",
+        Key::LearnTabEndgame => "Endgame",
+        Key::LessonGoal => "Goal: {goal}",
+        Key::LessonOutcome => "Result: {result}",
+        Key::OutcomeWin => "Win",
+        Key::OutcomeWinMate => "Win (mate in {n} moves)",
+        Key::OutcomeDraw => "Draw",
+        Key::OutcomeLoss => "Loss",
+        Key::OutcomeLossMate => "Loss (mated in {n} moves)",
         // --- Self practice ---
         Key::PracticeTitle => "Self practice",
         Key::PracticeDifficulty => "Difficulty (Pikafish)",
@@ -790,6 +836,36 @@ pub fn grade_label(grade: Grade) -> &'static str {
     }
 }
 
+/// Localised tablebase result word. The `TablebaseResult` is the raw
+/// side-to-move result — the caller resolves it to the learner's view
+/// first with [`xq_chessdb::TablebaseResult::for_learner`].
+#[must_use]
+pub fn tablebase_label(result: xq_chessdb::TablebaseResult) -> &'static str {
+    match result {
+        xq_chessdb::TablebaseResult::Win => t(Key::TablebaseWin),
+        xq_chessdb::TablebaseResult::Draw => t(Key::TablebaseDraw),
+        xq_chessdb::TablebaseResult::Loss => t(Key::TablebaseLoss),
+    }
+}
+
+/// Localised endgame outcome for the lesson-complete card
+/// ("Thắng (chiếu hết trong 5 nước)" / "Hòa" / ...).
+#[must_use]
+pub fn outcome_label(outcome: xq_book::Outcome) -> String {
+    use xq_book::Outcome;
+    match outcome {
+        Outcome::Win { dtm_moves: Some(n) } => {
+            t(Key::OutcomeWinMate).replace("{n}", &n.to_string())
+        }
+        Outcome::Win { dtm_moves: None } => t(Key::OutcomeWin).to_string(),
+        Outcome::Draw => t(Key::OutcomeDraw).to_string(),
+        Outcome::Loss { dtm_moves: Some(n) } => {
+            t(Key::OutcomeLossMate).replace("{n}", &n.to_string())
+        }
+        Outcome::Loss { dtm_moves: None } => t(Key::OutcomeLoss).to_string(),
+    }
+}
+
 /// Localised name of a piece kind in the current language (used in
 /// editor validation errors, e.g. "Một bên chỉ có tối đa 2 quân Mã.").
 #[must_use]
@@ -856,6 +932,32 @@ mod tests {
             (Key::GradeAcceptable, "Chấp nhận được", "Acceptable"),
             (Key::GradeInaccurate, "Thiếu chính xác", "Inaccurate"),
             (Key::GradeBlunder, "Sai lầm", "Blunder"),
+            (
+                Key::ChessDbTablebase,
+                "Tablebase: {result} ({n} nước)",
+                "Tablebase: {result} ({n} moves)",
+            ),
+            (Key::TablebaseWin, "thắng", "win"),
+            (Key::TablebaseDraw, "hòa", "draw"),
+            (Key::TablebaseLoss, "thua", "loss"),
+            (Key::LearnTabOpening, "Khai cuộc", "Opening"),
+            (Key::LearnTabMiddlegame, "Trung cuộc", "Middlegame"),
+            (Key::LearnTabEndgame, "Tàn cuộc", "Endgame"),
+            (Key::LessonGoal, "Mục tiêu: {goal}", "Goal: {goal}"),
+            (Key::LessonOutcome, "Kết quả: {result}", "Result: {result}"),
+            (Key::OutcomeWin, "Thắng", "Win"),
+            (
+                Key::OutcomeWinMate,
+                "Thắng (chiếu hết trong {n} nước)",
+                "Win (mate in {n} moves)",
+            ),
+            (Key::OutcomeDraw, "Hòa", "Draw"),
+            (Key::OutcomeLoss, "Thua", "Loss"),
+            (
+                Key::OutcomeLossMate,
+                "Thua (bị chiếu hết trong {n} nước)",
+                "Loss (mated in {n} moves)",
+            ),
             (
                 Key::AboutPikafishVersion,
                 "Engine: Pikafish 2026-09-06",

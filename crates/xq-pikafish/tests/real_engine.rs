@@ -402,3 +402,26 @@ fn perpetual_not_self_inflicted() {
         }
     }
 }
+
+/// `go mate` finds a known mate-in-1 from the Phase 0 middlegame
+/// candidates (`m-chieu_het_kep-2`: Red cannon c2c9 mates), and
+/// reports no forced mate from the start position.
+#[test]
+#[ignore]
+fn mate_search_finds_mate_in_one() {
+    let mut engine = real_engine();
+    let fen = "2bak1br1/4a4/4c2c1/p3p1p2/1n5np/2pR5/P3P1P1P/2C1BCN2/9/1N1AKAB2 w - - 0 1";
+    let req = EngineRequest::new(fen.to_string(), Vec::new(), SearchLimits::time_ms(5000));
+    let line = engine
+        .mate_search(&req, 5, &mut |_| {})
+        .expect("mate search chạy được")
+        .expect("có chiếu hết trong 1");
+    assert_eq!(line.score, Score::Mate(1));
+    assert_eq!(line.mv, parse_iccs("c2c9").expect("c2c9 parses"));
+    // No forced mate in a quiet position.
+    let req = startpos_req(SearchLimits::time_ms(1000));
+    let found = engine
+        .mate_search(&req, 3, &mut |_| {})
+        .expect("mate search chạy được");
+    assert!(found.is_none(), "startpos không có chiếu hết trong 3");
+}

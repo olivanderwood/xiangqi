@@ -102,6 +102,31 @@ impl PikafishEngine {
             .map_or_else(Vec::new, |s| s.missing_options.clone())
     }
 
+    /// Forced-mate search (`go mate N`) — see
+    /// [`UciSession::mate_search`]. A live-engine helper for book
+    /// verification (endgame mate problems, plan §5.6); NOT part of
+    /// the `Engine` trait, so the builtin engine needs no equivalent.
+    /// Validates the returned move like [`Engine::best_move`].
+    pub fn mate_search(
+        &mut self,
+        req: &EngineRequest,
+        mate_in: u32,
+        on_info: &mut dyn FnMut(&SearchInfo),
+    ) -> Result<Option<Line>, EngineError> {
+        let line = self.with_restart(|s| s.mate_search(req, mate_in, &mut *on_info))?;
+        if let Some(line) = &line {
+            let pos = req.position()?;
+            if !pos.legal_moves().contains(&line.mv) {
+                return Err(EngineError::IllegalMove(format!(
+                    "{} ở thế {}",
+                    iccs(line.mv),
+                    pos.to_fen()
+                )));
+            }
+        }
+        Ok(line)
+    }
+
     fn start_session(&mut self) -> Result<UciSession, EngineError> {
         UciSession::start_with_timeouts(
             &self.located.exe,

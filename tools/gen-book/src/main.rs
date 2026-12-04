@@ -11,6 +11,19 @@
 //! split because a single 41 MB file exceeds what the GitHub API
 //! accepts for a push (2026-11-12); the loader embeds both files.
 //!
+//! Middlegame/endgame mode (2026-12-02, plan §6.3): the lessons do
+//! not start from a hand-written prefix but from a FEN harvested
+//! from real games (Phase 0 lists, e.g.
+//! `data/endgame-lessons-batch1.json`):
+//!   gen-book --mode fen --kind endgame --depth 16 --plies 30
+//!            [--src <lessons.json>] [--out <endgame.json>]
+//! In `fen` mode each definition carries its own `start_fen`
+//! (required), `goal_vi` and `max_plies`; the output is a SINGLE
+//! file at `--out` (no red/black split — one book per phase). The
+//! tree-growing machinery (MultiPV spine + opponent sub-spines +
+//! `extend_leaves`) is shared with the opening mode; only the start
+//! position and the lesson depth differ.
+//!
 //! For each lesson in the source file, the defining prefix (the opening
 //! system's signature moves) is played, then Pikafish grows the spine:
 //! at every spine node the top 3 directions (or 4 when the 4th is within
@@ -39,10 +52,10 @@ use std::time::Instant;
 
 use serde::Deserialize;
 use xq_book::direction_count;
-use xq_book::schema::{BookFile, BookNode, End, Learner, Lesson, Source, Verdict};
+use xq_book::schema::{BookFile, BookNode, End, Learner, Lesson, LessonKind, Source, Verdict};
 use xq_core::board::Position;
 use xq_core::eval::MATE;
-use xq_core::notation::{parse_cn, render_cn};
+use xq_core::notation::{parse_cn, parse_iccs, render_cn};
 use xq_core::types::{Color, Move};
 use xq_engine::{Engine, EngineRequest, SearchLimits};
 use xq_pikafish::{locate, EngineOptions, PikafishEngine};
@@ -56,8 +69,34 @@ struct LessonDef {
     learner: Learner,
     level: u8,
     summary_vi: String,
+    #[serde(default)]
     sources: Vec<Source>,
+    /// Opening mode: the hand-written prefix. Fen mode: empty.
+    #[serde(default)]
     prefix: Vec<String>,
+    /// Fen mode: the harvested start position (required there).
+    #[serde(default)]
+    start_fen: Option<String>,
+    /// Fen mode: the lesson's goal ("Tìm nước thắng Xe", "Giữ hòa").
+    #[serde(default)]
+    goal_vi: Option<String>,
+    /// Fen mode: the lesson's own depth; defaults to `--plies`.
+    #[serde(default)]
+    max_plies: Option<usize>,
+    /// Fen mode: the lesson's kind; defaults to `--kind`.
+    #[serde(default)]
+    kind: Option<LessonKind>,
+    /// Grade by the book line, not by engine scores (2026-12-03:
+    /// Thất tinh tụ hội). When `true` AND `solution_iccs` is
+    /// non-empty, the tree is built verbatim from the solution line
+    /// instead of grown by the engine.
+    #[serde(default)]
+    grade_by_line: bool,
+    /// The published solution line, in ICCS (`h2f2`), for
+    /// `grade_by_line` lessons. Every move must be legal from the
+    /// evolving position; the line must be exactly `max_plies` long.
+    #[serde(default)]
+    solution_iccs: Vec<String>,
 }
 
 struct Args {
@@ -78,6 +117,13 @@ struct Args {
     /// grow opponent sub-spines: the opening phase, where the lesson
     /// lives. Deeper spine nodes keep single PV chains.
     branch_plies: usize,
+    /// `prefix` (default): start from the startpos + hand-written
+    /// prefix. `fen` (2026-12-02): start from each definition's
+    /// `start_fen` (middlegame/endgame books).
+    fen_mode: bool,
+    /// Lesson kind for `fen` mode (`--kind middlegame|endgame`;
+    /// a definition's own `kind` wins when present).
+    kind: LessonKind,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -91,6 +137,8 @@ fn parse_args() -> Result<Args, String> {
         max_gap: 300,
         side_spine_plies: 8,
         branch_plies: 16,
+        fen_mode: false,
+        kind: LessonKind::Opening,
     };
     let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
@@ -155,6 +203,29 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or_else(|| "--branch-plies cần một số".to_string())?
                     .parse()
                     .map_err(|_| "--branch-plies phải là số".to_string())?;
+            }
+            "--mode" => {
+                let mode = it
+                    .next()
+                    .ok_or_else(|| "--mode cần prefix hoặc fen".to_string())?;
+                args.fen_mode = match mode.as_str() {
+                    "prefix" => false,
+                    "fen" => true,
+                    _ => return Err("--mode phải là prefix hoặc fen".to_string()),
+                };
+            }
+            "--kind" => {
+                let kind = it
+                    .next()
+                    .ok_or_else(|| "--kind cần opening, middlegame hoặc endgame".to_string())?;
+                args.kind = match kind.as_str() {
+                    "opening" => LessonKind::Opening,
+                    "middlegame" => LessonKind::Middlegame,
+                    "endgame" => LessonKind::Endgame,
+                    _ => {
+                        return Err("--kind phải là opening, middlegame hoặc endgame".to_string());
+                    }
+                };
             }
             _ => return Err(format!("tham số lạ: {a}")),
         }
@@ -645,6 +716,77 @@ fn count_nodes(nodes: &[BookNode], leaves: &mut usize) -> usize {
     n
 }
 
+/// Build a `grade_by_line` lesson's tree verbatim from its published
+/// solution line (Thất tinh tụ hội, 2026-12-03): the engine reports a
+/// wrong mate −8 for this drawn classic, so no engine score may enter
+/// the tree. Every node carries `score_cp` 0 (the line draws with best
+/// play), learner moves carry a "theo lời giải sách" note, and the
+/// single leaf ends in a draw. Returns the tree and the final position
+/// (for the report line).
+fn solution_tree(
+    id: &str,
+    start: &Position,
+    learner: Color,
+    solution: &[String],
+    plies: usize,
+) -> Result<(Vec<BookNode>, Position), String> {
+    if solution.len() != plies {
+        return Err(format!(
+            "{id}: lời giải có {} nước, cần đúng {plies} nửa nước (max_plies)",
+            solution.len()
+        ));
+    }
+    let mut steps: Vec<(Position, Move)> = Vec::new();
+    let mut cur = start.clone();
+    for s in solution {
+        let mv = parse_iccs(s)
+            .map_err(|e| format!("{id}: nước trong lời giải {s:?} không parse được: {e:?}"))?;
+        if !cur.legal_moves().contains(&mv) {
+            return Err(format!(
+                "{id}: nước trong lời giải {s:?} không hợp lệ ở thế {}",
+                cur.to_fen()
+            ));
+        }
+        steps.push((cur.clone(), mv));
+        cur.make_move(mv);
+    }
+    // Build the single chain inside-out: the last node has no children.
+    let mut next: Vec<BookNode> = Vec::new();
+    for (p, mv) in steps.into_iter().rev() {
+        let note = if p.side() == learner {
+            Some("Nước theo lời giải sách.".to_string())
+        } else {
+            None
+        };
+        next = vec![BookNode {
+            mv: render_cn(&p, mv),
+            note_vi: note,
+            next,
+            weight: 1.0,
+            main: true,
+            trap: false,
+            source_ref: None,
+            end: None,
+            score_cp: Some(0),
+        }];
+    }
+    // The single leaf ends in a draw: the published line draws.
+    fn set_leaf_end(nodes: &mut [BookNode]) {
+        for node in nodes {
+            if node.next.is_empty() {
+                node.end = Some(End {
+                    verdict: Verdict::Equal,
+                    note_vi: "Hòa theo lời giải sách.".to_string(),
+                });
+            } else {
+                set_leaf_end(&mut node.next);
+            }
+        }
+    }
+    set_leaf_end(&mut next);
+    Ok((next, cur))
+}
+
 /// Self-check mirroring `validate_book.rs`: every move legal, learner
 /// nodes have notes (<=160 chars), leaves have ends, no duplicate
 /// siblings, `end` only on leaves, every node has a Pikafish score.
@@ -715,7 +857,13 @@ fn self_check(lesson: &Lesson) -> Result<(), String> {
         }
         Ok(())
     }
-    let start = Position::startpos();
+    // The tree grows from the lesson's start position: the startpos
+    // in opening mode, the harvested FEN in `fen` mode.
+    let start = lesson
+        .start_fen
+        .as_deref()
+        .and_then(|f| Position::from_fen(f).ok())
+        .unwrap_or_else(Position::startpos);
     walk(lesson, &lesson.tree, &start, &mut Vec::new())
 }
 
@@ -744,20 +892,87 @@ fn run() -> Result<(), String> {
     options.hash_mb = 128;
     let mut engine = PikafishEngine::spawn(located, options)
         .map_err(|e| format!("không chạy được Pikafish: {e}"))?;
-    let start_fen = Position::startpos().to_fen();
     let mut lessons: Vec<Lesson> = Vec::new();
     let mut total_nodes = 0;
     let mut total_leaves = 0;
     let mut total_analyses = 0;
     let t0 = Instant::now();
+    // Minified: pretty-printing would be ~10x bigger; the
+    // human-readable source is lessons-src.json.
+    let write = |lessons: Vec<Lesson>, path: &PathBuf| -> Result<(), String> {
+        let file = BookFile {
+            schema_version: 1,
+            lessons,
+        };
+        let out = serde_json::to_string(&file).map_err(|e| format!("không ghi được JSON: {e}"))?;
+        fs::write(path, out).map_err(|e| format!("không ghi {}: {e}", path.display()))?;
+        Ok(())
+    };
     for def in &defs {
         let lt0 = Instant::now();
         let learner = def.learner.color();
+        // Fen mode (middlegame/endgame): the lesson starts from its
+        // harvested FEN, with its own depth; prefix mode: startpos +
+        // hand-written prefix, `--plies` deep.
+        let (start_pos, plies) = if args.fen_mode {
+            let fen = def
+                .start_fen
+                .as_deref()
+                .ok_or_else(|| format!("{}: chế độ fen cần start_fen", def.id))?;
+            let pos = Position::from_fen(fen)
+                .map_err(|e| format!("{}: start_fen không hợp lệ: {e:?}", def.id))?;
+            (pos, def.max_plies.unwrap_or(args.plies))
+        } else {
+            (Position::startpos(), args.plies)
+        };
+        let start_fen = start_pos.to_fen();
+        // `grade_by_line` lessons (Thất tinh tụ hội): the tree IS the
+        // published solution line — no engine growth, no extension,
+        // no leaf verdicts from the engine (its mate −8 is wrong).
+        if def.grade_by_line {
+            if def.solution_iccs.is_empty() {
+                return Err(format!("{}: grade_by_line cần solution_iccs", def.id));
+            }
+            let (tree, final_pos) =
+                solution_tree(&def.id, &start_pos, learner, &def.solution_iccs, plies)?;
+            let mut leaves = 0;
+            let nodes = count_nodes(&tree, &mut leaves);
+            let lesson = Lesson {
+                id: def.id.clone(),
+                name_vi: def.name_vi.clone(),
+                name_zh: def.name_zh.clone(),
+                learner: def.learner,
+                level: def.level,
+                summary_vi: def.summary_vi.clone(),
+                start_fen: if args.fen_mode { Some(start_fen) } else { None },
+                max_plies: plies,
+                kind: def.kind.unwrap_or(args.kind),
+                goal_vi: def.goal_vi.clone(),
+                grade_by_line: true,
+                sources: def.sources.clone(),
+                tree,
+            };
+            self_check(&lesson)?;
+            println!(
+                "{}: {} nút theo lời giải sách ({} nửa nước), {} lá, 0 phân tích, thế cuối {} ({} nước hợp lệ), {:.1}s",
+                lesson.id,
+                nodes,
+                plies,
+                leaves,
+                final_pos.to_fen(),
+                final_pos.legal_moves().len(),
+                lt0.elapsed().as_secs_f32()
+            );
+            total_nodes += nodes;
+            total_leaves += leaves;
+            lessons.push(lesson);
+            continue;
+        }
         let mut gen = Gen {
             engine: &mut engine,
             start_fen: start_fen.clone(),
             depth: args.depth,
-            plies: args.plies,
+            plies,
             leaf_depth: args.leaf_depth,
             side_plies: args.side_plies,
             learner,
@@ -775,11 +990,13 @@ fn run() -> Result<(), String> {
         // the position before prefix move `i`. Each prefix move is scored
         // with Pikafish (`score_move`, same depth as the spine) — the
         // prefix is part of the dataset too, so its nodes need scores.
-        let mut positions: Vec<Position> = vec![Position::startpos()];
+        // In fen mode the prefix is normally empty: the lesson starts
+        // at the harvested FEN.
+        let mut positions: Vec<Position> = vec![start_pos.clone()];
         let mut moves: Vec<Move> = Vec::new();
         let mut prefix_scores: Vec<i32> = Vec::new();
         {
-            let mut p = Position::startpos();
+            let mut p = start_pos.clone();
             for s in &def.prefix {
                 let mv = parse_cn(&p, s)
                     .map_err(|e| format!("{}: prefix {:?} không hợp lệ: {e:?}", def.id, s))?;
@@ -792,17 +1009,17 @@ fn run() -> Result<(), String> {
                 positions.push(p.clone());
             }
         }
-        if moves.len() >= args.plies {
+        if moves.len() >= plies {
             return Err(format!(
                 "{}: prefix dài {} nửa nước, không dưới {}",
                 def.id,
                 moves.len(),
-                args.plies
+                plies
             ));
         }
         let pos = positions.last().expect("prefix đã đi").clone();
         let mut seen: HashSet<String> = positions.iter().map(|p| p.to_fen()).collect();
-        let remaining = args.plies - moves.len();
+        let remaining = plies - moves.len();
         let grown = gen.children_at(&pos, &moves, remaining, &mut seen, 0)?;
         // Wrap the prefix as a chain of single-child nodes above `grown`.
         let mut tree = grown;
@@ -827,12 +1044,14 @@ fn run() -> Result<(), String> {
                 score_cp: Some(prefix_scores[i]),
             }];
         }
-        // §8: extend every leaf to the full lesson depth (40 plies) so
-        // every path the learner can take lasts 20 moves, then give the
-        // (new) leaves their `end` verdicts.
+        // §8: extend every leaf to the full lesson depth so every
+        // path the learner can take lasts the lesson's length, then
+        // give the (new) leaves their `end` verdicts. The extension
+        // starts from the lesson's start position (fen mode) or the
+        // startpos (prefix mode).
         let mut ext_seen: HashSet<String> = positions.iter().map(|p| p.to_fen()).collect();
-        gen.extend_leaves(&mut tree, &Position::startpos(), &[], &mut ext_seen)?;
-        gen.finish_leaves(&mut tree, &Position::startpos(), &[])?;
+        gen.extend_leaves(&mut tree, &start_pos, &[], &mut ext_seen)?;
+        gen.finish_leaves(&mut tree, &start_pos, &[])?;
         let mut leaves = 0;
         let nodes = count_nodes(&tree, &mut leaves);
         let lesson = Lesson {
@@ -842,17 +1061,21 @@ fn run() -> Result<(), String> {
             learner: def.learner,
             level: def.level,
             summary_vi: def.summary_vi.clone(),
-            start_fen: None,
-            max_plies: args.plies,
+            start_fen: if args.fen_mode { Some(start_fen) } else { None },
+            max_plies: plies,
+            kind: def.kind.unwrap_or(args.kind),
+            goal_vi: def.goal_vi.clone(),
+            grade_by_line: def.grade_by_line,
             sources: def.sources.clone(),
             tree,
         };
         self_check(&lesson)?;
         println!(
-            "{}: {} nút ({} nối thêm tới 40 plies), {} lá, {} phân tích (+{} lá), {} sub-spine đối thủ, lệch lớn nhất {} cp ({} hướng bỏ vì lệch >{} cp), {:.1}s",
+            "{}: {} nút ({} nối thêm tới {} plies), {} lá, {} phân tích (+{} lá), {} sub-spine đối thủ, lệch lớn nhất {} cp ({} hướng bỏ vì lệch >{} cp), {:.1}s",
             lesson.id,
             nodes,
             gen.extended_nodes,
+            plies,
             leaves,
             gen.analyses,
             gen.leaf_analyses,
@@ -866,6 +1089,22 @@ fn run() -> Result<(), String> {
         total_leaves += leaves;
         total_analyses += gen.analyses + gen.leaf_analyses;
         lessons.push(lesson);
+    }
+    // Fen mode: one book per phase (middlegame/endgame lessons mix
+    // both learners in a single file), written to `--out` as-is.
+    // Prefix mode keeps the red/black split (see below).
+    if args.fen_mode {
+        write(lessons, &args.out)?;
+        println!(
+            "xong: {} bài, {} nút, {} lá, {} lần phân tích, tổng {:.1}s -> {}",
+            defs.len(),
+            total_nodes,
+            total_leaves,
+            total_analyses,
+            t0.elapsed().as_secs_f32(),
+            args.out.display()
+        );
+        return Ok(());
     }
     let red: Vec<Lesson> = lessons
         .iter()
@@ -883,17 +1122,6 @@ fn run() -> Result<(), String> {
     // (`.../openings-red.json`, the default); the Black file is the
     // same path with `-red` replaced by `-black`. Both files are always
     // written (one may be empty), because the loader embeds both.
-    let write = |lessons: Vec<Lesson>, path: &PathBuf| -> Result<(), String> {
-        let file = BookFile {
-            schema_version: 1,
-            lessons,
-        };
-        // Minified: pretty-printing would be ~10x bigger; the
-        // human-readable source is lessons-src.json.
-        let out = serde_json::to_string(&file).map_err(|e| format!("không ghi được JSON: {e}"))?;
-        fs::write(path, out).map_err(|e| format!("không ghi {}: {e}", path.display()))?;
-        Ok(())
-    };
     let black_path = {
         let stem = args
             .out

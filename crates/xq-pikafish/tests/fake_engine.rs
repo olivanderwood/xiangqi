@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use xq_core::board::Position;
 use xq_core::notation::parse_iccs;
-use xq_engine::{Engine, EngineRequest, SearchLimits};
+use xq_engine::{Engine, EngineRequest, Score, SearchLimits};
 use xq_pikafish::{EngineOptions, LocatedEngine, PikafishEngine, SessionTimeouts};
 
 fn short_timeouts() -> SessionTimeouts {
@@ -279,4 +279,31 @@ fn quit_on_drop() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn mate_search_finds_forced_mate() {
+    let fx = Fixture::new("mate-search");
+    let mut engine = spawn("mate", &fx, short_timeouts());
+    let req = startpos_req(SearchLimits::time_ms(500));
+    let line = engine
+        .mate_search(&req, 5, &mut |_| {})
+        .expect("mate search chạy được")
+        .expect("có chiếu hết");
+    assert_eq!(line.score, Score::Mate(3));
+    assert!(Position::startpos().legal_moves().contains(&line.mv));
+    // The session really sent `go mate 5`.
+    assert_eq!(fx.count_lines("go mate 5"), 1);
+}
+
+#[test]
+fn mate_search_returns_none_without_mate() {
+    let fx = Fixture::new("mate-search-none");
+    let mut engine = spawn("no_mate", &fx, short_timeouts());
+    let req = startpos_req(SearchLimits::time_ms(500));
+    let found = engine
+        .mate_search(&req, 5, &mut |_| {})
+        .expect("mate search chạy được");
+    assert!(found.is_none(), "không có chiếu hết trong 5");
+    assert_eq!(fx.count_lines("go mate 5"), 1);
 }

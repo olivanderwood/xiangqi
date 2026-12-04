@@ -70,6 +70,140 @@ pub struct ChessDbEval {
     pub top: Vec<ChessDbMove>,
 }
 
+impl ChessDbEval {
+    /// The tablebase result for this position, when ChessDB's note
+    /// carries one (see [`parse_tablebase_note`]). The result is from
+    /// the **side-to-move's** perspective at [`Self::fen`] (proven
+    /// directly 2026-12-02: the same bare-general-vs-pawn board
+    /// reports `W-M-0007` with Black to move and `L-M-0006` with Red
+    /// to move — the letter flips with the side to move, so `W`
+    /// means "the side to move wins", not "Red wins"). Use
+    /// [`TablebaseResult::for_learner`] to read it from the learner's
+    /// point of view.
+    #[must_use]
+    pub fn tablebase(&self) -> Option<TablebaseOutcome> {
+        self.top.first().and_then(|m| parse_tablebase_note(&m.note))
+    }
+}
+
+/// A ChessDB endgame-tablebase (EGTB) result, from the **side to
+/// move's** perspective: `W` = the side to move wins, `D` = draw,
+/// `L` = the side to move loses. (ChessDB's `score`/`winrate` fields
+/// are documented as Red's perspective — the tablebase letter is
+/// NOT: it flips with the side to move, see
+/// [`ChessDbEval::tablebase`].)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TablebaseResult {
+    Win,
+    Draw,
+    Loss,
+}
+
+impl TablebaseResult {
+    /// Read the result from the learner's point of view: unchanged
+    /// when the learner is the side to move, `Win` ↔ `Loss` when
+    /// the opponent is. A draw stays a draw.
+    #[must_use]
+    pub fn for_learner(self, learner_to_move: bool) -> Self {
+        if learner_to_move {
+            self
+        } else {
+            match self {
+                TablebaseResult::Win => TablebaseResult::Loss,
+                TablebaseResult::Draw => TablebaseResult::Draw,
+                TablebaseResult::Loss => TablebaseResult::Win,
+            }
+        }
+    }
+
+    /// Vietnamese word for the result (from whoever's perspective
+    /// the caller already resolved it to).
+    #[must_use]
+    pub fn label_vi(self) -> &'static str {
+        match self {
+            TablebaseResult::Win => "thắng",
+            TablebaseResult::Draw => "hòa",
+            TablebaseResult::Loss => "thua",
+        }
+    }
+}
+
+/// A parsed tablebase note: the result (side to move) plus how far
+/// away it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TablebaseOutcome {
+    /// Win / draw / loss for the side to move.
+    pub result: TablebaseResult,
+    /// The kind letter after the result (`M` = mate distance in the
+    /// positions seen so far; kept raw — other letters would mean a
+    /// different distance, e.g. conversion).
+    pub kind: char,
+    /// Distance in **plies** (half-moves) to the mate/conversion:
+    /// `W-M-0007` is mate in 4 moves, i.e. 7 plies. Display in moves
+    /// as `(plies + 1) / 2`.
+    pub plies: u32,
+}
+
+impl TablebaseOutcome {
+    /// Distance in full moves (mate in N), for display.
+    #[must_use]
+    pub fn moves(self) -> u32 {
+        self.plies.div_ceil(2)
+    }
+}
+
+/// Read the tablebase result out of a ChessDB `note`, if the
+/// position is in the tablebase.
+///
+/// ChessDB marks EGTB positions in the best move's note as
+/// `(W|D|L)-<kind>-<plies>`, e.g. `! (W-M-0037)`: the side to move
+/// wins by mate in 37 plies. Ordinary book notes carry an ECCO code
+/// instead (`! (45-02)`) and parse to `None`. The note is scanned
+/// for the first `(X-Y-NNNN)` group; the search is by hand (no regex
+/// dependency in this crate).
+#[must_use]
+pub fn parse_tablebase_note(note: &str) -> Option<TablebaseOutcome> {
+    let bytes = note.as_bytes();
+    let mut i = 0;
+    // Shortest group is 7 bytes: `(W-M-0)`.
+    while i + 7 <= bytes.len() {
+        if bytes[i] == b'(' {
+            let result = match bytes[i + 1] {
+                b'W' => Some(TablebaseResult::Win),
+                b'D' => Some(TablebaseResult::Draw),
+                b'L' => Some(TablebaseResult::Loss),
+                _ => None,
+            };
+            if let Some(result) = result {
+                let kind = bytes[i + 3] as char;
+                if bytes[i + 2] == b'-'
+                    && kind.is_ascii_uppercase()
+                    && bytes[i + 4] == b'-'
+                    && bytes[i + 5].is_ascii_digit()
+                {
+                    let mut j = i + 5;
+                    let mut plies: u32 = 0;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        plies = plies
+                            .saturating_mul(10)
+                            .saturating_add(u32::from(bytes[j] - b'0'));
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b')' {
+                        return Some(TablebaseOutcome {
+                            result,
+                            kind,
+                            plies,
+                        });
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// What can go wrong when asking ChessDB. "No data for this position"
 /// is NOT an error: it is an evaluation with an empty `top` list.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -609,5 +743,138 @@ mod tests {
         assert_eq!(eval.fen, fen);
         assert!(!eval.top.is_empty(), "startpos phải có nước");
         assert_eq!(eval.score, eval.top.first().map(|m| m.score));
+    }
+
+    /// Tablebase notes: the 13 real EGTB notes from
+    /// `data/phase0-endgame-data-candidates.json` (every position
+    /// there whose `chessdb_egtb` is set — the note agrees with that
+    /// field in all 13 cases) plus the 2 notes from the direct proof
+    /// in `data/phase0-endgame-black-summary.md` §5 (the same
+    /// bare-general-vs-pawn board: `W-M-0007` Black to move,
+    /// `L-M-0006` Red to move). The raw letter is the side-to-move's
+    /// result — NOT Red's.
+    #[test]
+    fn parses_real_tablebase_notes() {
+        let cases: [(&str, TablebaseResult, char, u32); 15] = [
+            ("! (L-M-0048)", TablebaseResult::Loss, 'M', 48),
+            ("! (W-M-0076)", TablebaseResult::Win, 'M', 76),
+            ("! (W-M-0217)", TablebaseResult::Win, 'M', 217),
+            ("! (D-M-0000)", TablebaseResult::Draw, 'M', 0),
+            ("! (L-M-0036)", TablebaseResult::Loss, 'M', 36),
+            ("! (D-M-0000)", TablebaseResult::Draw, 'M', 0),
+            ("! (L-M-0080)", TablebaseResult::Loss, 'M', 80),
+            ("! (D-M-0000)", TablebaseResult::Draw, 'M', 0),
+            ("! (L-M-0112)", TablebaseResult::Loss, 'M', 112),
+            ("! (D-M-0000)", TablebaseResult::Draw, 'M', 0),
+            ("! (L-M-0044)", TablebaseResult::Loss, 'M', 44),
+            ("! (W-M-0037)", TablebaseResult::Win, 'M', 37),
+            ("! (D-M-0000)", TablebaseResult::Draw, 'M', 0),
+            // §5 proof: same board, Black to move wins, Red to move
+            // loses — the letter follows the side to move.
+            ("! (W-M-0007)", TablebaseResult::Win, 'M', 7),
+            ("! (L-M-0006)", TablebaseResult::Loss, 'M', 6),
+        ];
+        for (note, result, kind, plies) in cases {
+            let out = parse_tablebase_note(note).expect("note tablebase đọc được");
+            assert_eq!(out.result, result, "note {note}");
+            assert_eq!(out.kind, kind, "note {note}");
+            assert_eq!(out.plies, plies, "note {note}");
+        }
+    }
+
+    #[test]
+    fn tablebase_note_rejects_non_egtb_notes() {
+        // ECCO book notes have no W/D/L letter.
+        assert_eq!(parse_tablebase_note("! (45-02)"), None);
+        assert_eq!(parse_tablebase_note("? (06-01)"), None);
+        assert_eq!(parse_tablebase_note(""), None);
+        // No parentheses: not a note group.
+        assert_eq!(parse_tablebase_note("W-M-0037"), None);
+        // Lowercase letters are not tablebase results.
+        assert_eq!(parse_tablebase_note("! (w-m-0037)"), None);
+        // Another kind letter still parses (raw).
+        assert_eq!(
+            parse_tablebase_note("! (W-X-0012)"),
+            Some(TablebaseOutcome {
+                result: TablebaseResult::Win,
+                kind: 'X',
+                plies: 12,
+            })
+        );
+    }
+
+    #[test]
+    fn tablebase_plies_convert_to_moves() {
+        // The note counts plies: 7 plies is mate in 4 moves (the §5
+        // proof position: engine mate +4), 6 plies is mate in 3.
+        assert_eq!(
+            parse_tablebase_note("! (W-M-0007)").expect("parse").moves(),
+            4
+        );
+        assert_eq!(
+            parse_tablebase_note("! (L-M-0006)").expect("parse").moves(),
+            3
+        );
+        assert_eq!(
+            parse_tablebase_note("! (D-M-0000)").expect("parse").moves(),
+            0
+        );
+    }
+
+    #[test]
+    fn tablebase_result_reads_from_learner_view() {
+        // The raw letter is the side to move's result: unchanged
+        // when the learner is to move, Win <-> Loss otherwise.
+        assert_eq!(TablebaseResult::Win.for_learner(true), TablebaseResult::Win);
+        assert_eq!(
+            TablebaseResult::Win.for_learner(false),
+            TablebaseResult::Loss
+        );
+        assert_eq!(
+            TablebaseResult::Loss.for_learner(false),
+            TablebaseResult::Win
+        );
+        assert_eq!(
+            TablebaseResult::Draw.for_learner(false),
+            TablebaseResult::Draw
+        );
+    }
+
+    #[test]
+    fn eval_tablebase_comes_from_the_best_move_note() {
+        let body = "move:e1d2,score:-226,rank:0,note:! (W-M-0037),winrate:100.00,drawrate:0.00,lossrate:0.00|move:e1e2,score:-100,rank:1,note:! (45-02),winrate:50.00,drawrate:50.00,lossrate:0.00";
+        let moves = parse_queryall(body).expect("parse được");
+        let eval = ChessDbEval {
+            fen: "test".to_string(),
+            score: moves.first().map(|m| m.score),
+            top: moves,
+        };
+        assert_eq!(
+            eval.tablebase(),
+            Some(TablebaseOutcome {
+                result: TablebaseResult::Win,
+                kind: 'M',
+                plies: 37,
+            })
+        );
+        // An ECCO-only position has no tablebase result.
+        let body =
+            "move:b2e2,score:1,rank:2,note:! (45-02),winrate:1.87,drawrate:96.40,lossrate:1.73";
+        let moves = parse_queryall(body).expect("parse được");
+        let eval = ChessDbEval {
+            fen: "test".to_string(),
+            score: moves.first().map(|m| m.score),
+            top: moves,
+        };
+        assert_eq!(eval.tablebase(), None);
+        assert_eq!(
+            ChessDbEval {
+                fen: "test".to_string(),
+                score: None,
+                top: Vec::new(),
+            }
+            .tablebase(),
+            None
+        );
     }
 }

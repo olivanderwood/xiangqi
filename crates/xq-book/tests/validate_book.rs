@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use xq_book::schema::{BookNode, End, Lesson, Verdict};
+use xq_book::schema::{BookNode, End, Lesson, LessonKind, Verdict};
 use xq_book::Book;
 use xq_core::board::Position;
 use xq_core::notation::{parse_cn, parse_wxf};
@@ -120,7 +120,8 @@ fn is_cjk(c: char) -> bool {
 #[test]
 fn book_parses() {
     let book = load();
-    assert_eq!(book.lessons.len(), 37, "phải có 37 bài học");
+    // 37 khai cuộc + 270 trung cuộc + 102 tàn cuộc (GEN-STATUS.md).
+    assert_eq!(book.lessons.len(), 409, "phải có 409 bài học");
 }
 
 #[test]
@@ -129,25 +130,49 @@ fn ids_unique_and_prefixed() {
     let mut seen = std::collections::HashSet::new();
     for lesson in &book.lessons {
         assert!(seen.insert(lesson.id.clone()), "id trùng: {}", lesson.id);
-        let prefix = if lesson.learner == xq_book::schema::Learner::Red {
-            "r-"
-        } else {
-            "b-"
+        // Tiền tố theo kind (GEN-STATUS.md): Opening r-/b- theo
+        // learner, Middlegame m-/mb-, Endgame eg-.
+        let prefix = match lesson.kind {
+            LessonKind::Opening => {
+                if lesson.learner == xq_book::schema::Learner::Red {
+                    "r-"
+                } else {
+                    "b-"
+                }
+            }
+            LessonKind::Middlegame => {
+                if lesson.learner == xq_book::schema::Learner::Red {
+                    "m-"
+                } else {
+                    "mb-"
+                }
+            }
+            LessonKind::Endgame => "eg-",
         };
         assert!(
             lesson.id.starts_with(prefix),
-            "id {} không khớp tiền tố {} của learner {:?}",
+            "id {} không khớp tiền tố {} của kind {:?} / learner {:?}",
             lesson.id,
             prefix,
+            lesson.kind,
             lesson.learner
         );
-        assert!(
-            lesson
+        // Id khai cuộc chỉ dùng [a-z0-9-]; id trung/tàn cuộc dùng
+        // thêm `_` làm dấu phân tách (vd `m-chieu_het_kep-1`).
+        let charset_ok = match lesson.kind {
+            LessonKind::Opening => lesson
                 .id
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
-            "id {} chứa ký tự ngoài [a-z0-9-]",
-            lesson.id
+            LessonKind::Middlegame | LessonKind::Endgame => lesson
+                .id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'),
+        };
+        assert!(
+            charset_ok,
+            "id {} chứa ký tự ngoài bảng chữ cái cho phép của kind {:?}",
+            lesson.id, lesson.kind
         );
         assert!(
             (1..=3).contains(&lesson.level),
@@ -292,16 +317,27 @@ fn sources_present() {
         assert!(!lesson.sources.is_empty(), "{}: thiếu sources", lesson.id);
         for src in &lesson.sources {
             assert!(
-                src.url.starts_with("https://"),
-                "{}: nguồn {:?} không bắt đầu bằng https://",
-                lesson.id,
-                src.url
-            );
-            assert!(
                 !src.title.trim().is_empty(),
                 "{}: nguồn thiếu title",
                 lesson.id
             );
+            if src.url.is_empty() {
+                // Chỉ nguồn "Ván thật:..." (trung cuộc, từ dữ liệu
+                // ván thật) được phép không có URL.
+                assert!(
+                    src.title.starts_with("Ván thật:"),
+                    "{}: nguồn {:?} có url rỗng nhưng không phải ván thật",
+                    lesson.id,
+                    src.title
+                );
+            } else {
+                assert!(
+                    src.url.starts_with("https://"),
+                    "{}: nguồn {:?} không bắt đầu bằng https://",
+                    lesson.id,
+                    src.url
+                );
+            }
         }
         // source_ref (nếu có) phải nằm trong phạm vi.
         fn check(lesson: &Lesson, nodes: &[BookNode]) {
@@ -328,8 +364,16 @@ fn sources_present() {
 #[test]
 fn thirty_seven_lessons() {
     let book = load();
-    let reds = book.by_learner(xq_core::Color::Red).len();
-    let blacks = book.by_learner(xq_core::Color::Black).len();
+    // Chỉ đếm bài khai cuộc: 25 Red + 12 Black (§9 + §13 + §17).
+    let openings = book.by_kind(LessonKind::Opening);
+    let reds = openings
+        .iter()
+        .filter(|l| l.learner == xq_book::schema::Learner::Red)
+        .count();
+    let blacks = openings
+        .iter()
+        .filter(|l| l.learner == xq_book::schema::Learner::Black)
+        .count();
     // §9 + §13 + §17: 25 Red-learner lessons and 12 Black-learner
     // lessons (8 symmetric to a Red lesson, 4 generated fresh by
     // gen-book). The 2 zero-game Red lessons were removed (§17) and
@@ -351,7 +395,13 @@ fn opponent_variations_are_deep() {
     fn count(nodes: &[BookNode]) -> usize {
         nodes.iter().map(|n| 1 + count(&n.next)).sum()
     }
+    // Chỉ chạy trên bài khai cuộc: cây trung/tàn cuộc nông theo
+    // thiết kế (plies 12–30, mỗi bài một thế cờ) nên không có biến
+    // đối thủ sâu kiểu khai cuộc.
     for lesson in &book.lessons {
+        if lesson.kind != LessonKind::Opening {
+            continue;
+        }
         let learner = lesson.learner.color();
         let mut pos = start_pos(lesson);
         let mut level: &[BookNode] = &lesson.tree;
@@ -447,11 +497,18 @@ fn end_is_decisive(end: &End) -> bool {
 /// position — NOT from the node's stored score, which is a propagated
 /// approximation from an older analysis and can be far off (a leaf
 /// stored at +45 cp was really +730 cp, mate in 2, etc.).
+///
+/// Chỉ chạy trên bài khai cuộc: cây trung/tàn cuộc kết thúc khi thế
+/// cờ chiến thuật đã phân giải (chiếu hết / thắng chất rõ ràng, vd
+/// hơn 3.3 tốt ở 12 nửa nước) chứ không kéo dài tới `max_plies`.
 #[test]
 fn every_path_reaches_twenty_moves() {
     let book = load();
     let mut errors: Vec<String> = Vec::new();
     for lesson in &book.lessons {
+        if lesson.kind != LessonKind::Opening {
+            continue;
+        }
         let start = start_pos(lesson);
         let mut path = Vec::new();
         walk(
@@ -625,4 +682,53 @@ fn engine_sanity() {
         "nước lệch engine >150:\n{}",
         violations.join("\n")
     );
+}
+
+/// Sách trung/tàn cuộc (2026-12-02) đã đủ bài đợt 1: 270 trung cuộc
+/// + 102 tàn cuộc, trên 37 bài khai cuộc — tổng 409 bài.
+#[test]
+fn new_books_have_expected_counts() {
+    let book = load();
+    assert_eq!(book.lessons.len(), 409, "phải có 409 bài");
+    assert_eq!(
+        book.by_kind(LessonKind::Opening).len(),
+        37,
+        "phải có 37 bài khai cuộc"
+    );
+    assert_eq!(
+        book.by_kind(LessonKind::Middlegame).len(),
+        270,
+        "phải có 270 bài trung cuộc"
+    );
+    assert_eq!(
+        book.by_kind(LessonKind::Endgame).len(),
+        102,
+        "phải có 102 bài tàn cuộc"
+    );
+}
+
+/// Mọi bài trong sách đều có `kind` hợp lệ và (khi là bài
+/// trung/tàn cuộc) có `start_fen` + mục tiêu: bài trung/tàn cuộc
+/// bắt đầu từ một thế cờ giữa ván, không phải từ đầu ván.
+#[test]
+fn mid_endgame_lessons_have_start_fen_and_goal() {
+    let book = load();
+    for lesson in &book.lessons {
+        if lesson.kind == LessonKind::Opening {
+            continue;
+        }
+        assert!(
+            lesson.start_fen.is_some(),
+            "{}: bài trung/tàn cuộc phải có start_fen",
+            lesson.id
+        );
+        assert!(
+            lesson
+                .goal_vi
+                .as_deref()
+                .is_some_and(|g| !g.trim().is_empty()),
+            "{}: bài trung/tàn cuộc phải có goal_vi",
+            lesson.id
+        );
+    }
 }

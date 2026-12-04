@@ -239,6 +239,45 @@ impl UciSession {
         result
     }
 
+    /// Search for a forced mate in at most `mate_in` moves
+    /// (`go mate N`, plan §5.6/§6.2 — verifying composed mate
+    /// problems and endgame book lines). Returns the mating line
+    /// when the engine finds a forced mate for the side to move (its
+    /// score is `Score::Mate`), or `None` when there is no forced
+    /// mate within N moves (the engine answers `bestmove (none)`).
+    /// A mate score that is not for the side to move also yields
+    /// `None`. Scores are the side-to-move's view (UCI standard —
+    /// see the 2026-12-02 correction: never flip by colour).
+    pub fn mate_search(
+        &mut self,
+        req: &EngineRequest,
+        mate_in: u32,
+        on_info: &mut dyn FnMut(&SearchInfo),
+    ) -> Result<Option<Line>, EngineError> {
+        self.stop.store(false, Ordering::SeqCst);
+        self.send_position(req)?;
+        self.process.send(&format!("go mate {mate_in}"))?;
+        // `go mate` carries no time limit: cap the wait like a
+        // depth-only search.
+        let (best, lines) = self.wait_bestmove(DEPTH_SEARCH_CAP, on_info)?;
+        let Some(mv) = best else {
+            return Ok(None);
+        };
+        // The best line is multipv 1's final info; fall back to the
+        // raw bestmove with an unknown score if no info arrived.
+        let line = lines.get(&1).cloned().unwrap_or(Line {
+            mv,
+            score: Score::Cp(0),
+            depth: 0,
+            pv: vec![mv],
+        });
+        if matches!(line.score, Score::Mate(n) if n > 0) {
+            Ok(Some(Line { mv, ..line }))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Score of one specific move, from the side-to-move's perspective.
     /// Prefers `go ... searchmoves <mv>`; falls back to searching the
     /// child position and negating the score (§2.5).

@@ -17,6 +17,10 @@
 //! - `no_rule60`: like `ok` but does not advertise `Rule60MaxPly` /
 //!   `Sixty Move Rule`.
 //! - `slow_go`: waits 2 s before answering `go`.
+//! - `mate`: answers `go mate N` with a forced mate (`score mate 3`)
+//!   for the first legal move.
+//! - `no_mate`: answers `go mate N` with `bestmove (none)` (no
+//!   forced mate within N).
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
@@ -169,6 +173,25 @@ fn main() {
                     .position(|t| *t == "searchmoves")
                     .and_then(|i| tokens.get(i + 1).copied());
                 let legal = pos.legal_moves();
+                // `go mate N`: a forced mate (script `mate`) or none
+                // at all (script `no_mate`).
+                if script == "mate" {
+                    let best = legal
+                        .first()
+                        .map(|m| xq_core::notation::iccs(*m))
+                        .unwrap_or_else(|| "h2e2".to_string());
+                    println!(
+                        "info depth 10 seldepth 12 multipv 1 score mate 3 nodes 1000 nps 500000 time 10 pv {best}"
+                    );
+                    println!("bestmove {best}");
+                    let _ = out.flush();
+                    continue;
+                }
+                if script == "no_mate" {
+                    println!("bestmove (none)");
+                    let _ = out.flush();
+                    continue;
+                }
                 let best = match searchmoves {
                     Some(mv) => mv.to_string(),
                     None => legal

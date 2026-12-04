@@ -44,6 +44,7 @@ use iced::{Element, Length, Subscription, Task};
 use xq_chessdb::ChessDbEval;
 use xq_core::board::Position;
 use xq_core::notation;
+use xq_core::types::Color;
 
 /// Desktop only: the bridge subscription. On wasm the panel has no
 /// subscription (see `subscription`).
@@ -77,6 +78,11 @@ pub struct ChessDbPanel {
     /// the score chip + best move, no "%" (Hieu, 2026-11-12); Play
     /// shows the rates.
     pub show_win_rate: bool,
+    /// The learner's colour for endgame lessons: when set, the
+    /// section shows the tablebase line (plan §6.5, 2026-12-02).
+    /// `None` (default) hides it — Play / Practice / opening
+    /// lessons never show it.
+    learner: Option<Color>,
     /// The bridge subscription's identity (see `subscription`).
     bridge_id: &'static str,
     tx: Sender<ChessDbRequest>,
@@ -106,6 +112,7 @@ impl ChessDbPanel {
         let ChessDbWorker { tx, rx } = ChessDbWorker::new();
         Self {
             show_win_rate,
+            learner: None,
             bridge_id,
             tx,
             rx: Arc::new(Mutex::new(rx)),
@@ -121,6 +128,15 @@ impl ChessDbPanel {
     #[must_use]
     pub fn view_state(&self) -> &ChessDbView {
         &self.view
+    }
+
+    /// Show the tablebase line for an endgame lesson (`Some(learner
+    /// colour)`), or hide it (`None` — the default, and what
+    /// opening/middlegame lessons use). The line reads the tablebase
+    /// result from the learner's point of view (the raw `W/D/L` is
+    /// the side to move's — see [`xq_chessdb::ChessDbEval::tablebase`]).
+    pub fn set_endgame_learner(&mut self, learner: Option<Color>) {
+        self.learner = learner;
     }
 
     /// Ask for the evaluation of `fen` — but only when it differs
@@ -272,6 +288,22 @@ impl ChessDbPanel {
                 .unwrap_or_else(|| best.mv.clone());
             col = col
                 .push(text(i18n::t(Key::ChessDbBestMove).replace("{name}", &name)).size(FONT_BODY));
+        }
+        // Tablebase line (endgame lessons only, plan §6.5): the
+        // position's EGTB result from the LEARNER's point of view —
+        // the raw letter is the side to move's, so it is flipped
+        // when the opponent is to move. Only shown when ChessDB has
+        // a W/D/L for this position.
+        if let (Some(learner), Some(tb)) = (self.learner, eval.tablebase()) {
+            let result = tb.result.for_learner(pos.side() == learner);
+            col = col.push(
+                text(
+                    i18n::t(Key::ChessDbTablebase)
+                        .replace("{result}", i18n::tablebase_label(result))
+                        .replace("{n}", &tb.moves().to_string()),
+                )
+                .size(FONT_BODY),
+            );
         }
         col.into()
     }
